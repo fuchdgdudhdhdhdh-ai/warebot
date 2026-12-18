@@ -22,6 +22,45 @@ class Repo(Protocol):
     async def clear_pair_request(self, tg: int) -> None: ...
 
 
+EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
+    "users": frozenset({"telegram_id", "phone", "jid", "push_name", "created_at"}),
+    "pair_requests": frozenset({"telegram_id", "phone", "attempts", "issued_at", "expires_at"}),
+}
+
+
+class SchemaValidationError(RuntimeError):
+    """Миграции завершились, но схема БД не соответствует ожиданиям."""
+
+
+async def validate_schema(connection: Any) -> None:
+    rows = await connection.fetch(
+        """
+        SELECT table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = ANY($1::text[])
+        """,
+        list(EXPECTED_COLUMNS),
+    )
+    actual: dict[str, set[str]] = {table: set() for table in EXPECTED_COLUMNS}
+    for row in rows:
+        table = row["table_name"]
+        column = row["column_name"]
+        if table in actual:
+            actual[table].add(column)
+
+    missing = {
+        table: sorted(columns - actual[table])
+        for table, columns in EXPECTED_COLUMNS.items()
+        if columns - actual[table]
+    }
+    if missing:
+        details = "; ".join(
+            f"{table}: {', '.join(columns)}" for table, columns in sorted(missing.items())
+        )
+        raise SchemaValidationError(f"database schema is missing required columns: {details}")
+
+
 class PgRepo:
     def __init__(self, pool: asyncpg.Pool):
         self.pool = pool
@@ -29,8 +68,14 @@ class PgRepo:
     @classmethod
     async def connect(cls, dsn: str, migrations_path: str) -> "PgRepo":
         pool = await asyncpg.create_pool(dsn, min_size=1, max_size=5)
-        async with pool.acquire() as con:
-            await con.execute(Path(migrations_path).read_text(encoding="utf-8"))
+        try:
+            migration_sql = Path(migrations_path).read_text(encoding="utf-8")
+            async with pool.acquire() as con:
+                await con.execute(migration_sql)
+                await validate_schema(con)
+        except BaseException:
+            await pool.close()
+            raise
         return cls(pool)
 
     async def close(self) -> None:
