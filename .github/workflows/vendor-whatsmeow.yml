@@ -1,0 +1,74 @@
+name: Vendor whatsmeow
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  vendor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Clone whatsmeow and preserve registration reference
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone --quiet https://github.com/tulir/whatsmeow /tmp/wm
+
+          mkdir -p wa/third_party
+
+          deleted_commit="$(git -C /tmp/wm log --all --diff-filter=D --format=%H -- register.go registration.go | head -1 || true)"
+          if [ -n "$deleted_commit" ]; then
+            deleted_file="$(git -C /tmp/wm show --format= --name-status "$deleted_commit" -- register.go registration.go | awk '$1 == "D" { print $2; exit }')"
+            if [ -n "$deleted_file" ] && git -C /tmp/wm cat-file -e "$deleted_commit^:$deleted_file" 2>/dev/null; then
+              git -C /tmp/wm show "$deleted_commit^:$deleted_file" > wa/third_party/register-reference.go.txt
+            else
+              printf '%s\n' 'не найдено' > wa/third_party/register-reference.go.txt
+            fi
+          else
+            registration_commit="$(git -C /tmp/wm log --all -S 'v2/register' --format=%H | head -1 || true)"
+            if [ -n "$registration_commit" ]; then
+              registration_file=""
+              for candidate in register.go registration.go; do
+                if git -C /tmp/wm cat-file -e "$registration_commit^:$candidate" 2>/dev/null; then
+                  registration_file="$candidate"
+                  break
+                fi
+              done
+              if [ -n "$registration_file" ]; then
+                git -C /tmp/wm show "$registration_commit^:$registration_file" > wa/third_party/register-reference.go.txt
+              else
+                printf '%s\n' 'не найдено' > wa/third_party/register-reference.go.txt
+              fi
+            else
+              printf '%s\n' 'не найдено' > wa/third_party/register-reference.go.txt
+            fi
+          fi
+
+          cp -r /tmp/wm wa/third_party/whatsmeow
+          rm -rf wa/third_party/whatsmeow/.git
+
+          cd wa
+          go mod edit -replace go.mau.fi/whatsmeow=./third_party/whatsmeow
+          cd ..
+
+      - name: Commit and push vendored source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name vendor-bot
+          git config user.email actions@users.noreply.github.com
+
+          git add wa/third_party wa/go.mod
+          if git diff --cached --quiet; then
+            echo "No vendoring changes to commit."
+            exit 0
+          fi
+          git commit -m "vendor whatsmeow source"
+          git push
